@@ -55,6 +55,10 @@ pub enum Error {
     UnsupportedEdit {
         type_name: String,
     },
+    CantStore {
+        type_name: String,
+        value: f32,
+    },
     Cli(String),
 }
 
@@ -110,6 +114,10 @@ impl fmt::Display for Error {
             Error::UnsupportedEdit { type_name } => write!(
                 f,
                 "cannot edit {type_name} blocks yet: scion edits F32, F16, BF16, F64, I8, I16, I32, I64, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0"
+            ),
+            Error::CantStore { type_name, value } => write!(
+                f,
+                "cannot store {value} in a {type_name} block: the block scale is zero, so only 0 fits"
             ),
             Error::Cli(message) => write!(f, "{message}"),
         }

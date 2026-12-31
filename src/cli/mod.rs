@@ -3,6 +3,7 @@
 pub mod args;
 pub mod info;
 pub mod ls;
+pub mod set;
 pub mod show;
 
 use std::ffi::OsString;
@@ -30,6 +31,7 @@ fn command_usage(name: &str) -> Option<&'static str> {
         "info" => Some(info::USAGE),
         "ls" => Some(ls::USAGE),
         "show" => Some(show::USAGE),
+        "set" => Some(set::USAGE),
         _ => None,
     }
 }
@@ -68,6 +70,7 @@ where
         "info" => info::run(rest),
         "ls" => ls::run(rest),
         "show" => show::run(rest),
+        "set" => set::run(rest),
         other => {
             // `scion model.gguf` is the same as `scion info model.gguf`.
             if std::path::Path::new(other).exists() {

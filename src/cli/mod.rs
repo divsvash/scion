@@ -2,6 +2,7 @@
 
 pub mod args;
 pub mod info;
+pub mod ls;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -26,6 +27,7 @@ run scion help <command> for the details of one command.
 fn command_usage(name: &str) -> Option<&'static str> {
     match name {
         "info" => Some(info::USAGE),
+        "ls" => Some(ls::USAGE),
         _ => None,
     }
 }
@@ -62,6 +64,7 @@ where
             Ok(ExitCode::SUCCESS)
         }
         "info" => info::run(rest),
+        "ls" => ls::run(rest),
         other => {
             // `scion model.gguf` is the same as `scion info model.gguf`.
             if std::path::Path::new(other).exists() {

@@ -5,3 +5,4 @@ pub mod error;
 pub mod file;
 pub mod tensor;
 pub mod value;
+pub mod write;

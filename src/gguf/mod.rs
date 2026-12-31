@@ -1,0 +1,4 @@
+//! GGUF container parsing: header, metadata and tensor table.
+
+pub mod cursor;
+pub mod error;

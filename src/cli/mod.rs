@@ -1,5 +1,6 @@
 //! Command line parsing and dispatch.
 
+pub mod ablate;
 pub mod args;
 pub mod info;
 pub mod ls;
@@ -32,6 +33,7 @@ fn command_usage(name: &str) -> Option<&'static str> {
         "ls" => Some(ls::USAGE),
         "show" => Some(show::USAGE),
         "set" => Some(set::USAGE),
+        "ablate" => Some(ablate::USAGE),
         _ => None,
     }
 }
@@ -71,6 +73,7 @@ where
         "ls" => ls::run(rest),
         "show" => show::run(rest),
         "set" => set::run(rest),
+        "ablate" => ablate::run(rest),
         other => {
             // `scion model.gguf` is the same as `scion info model.gguf`.
             if std::path::Path::new(other).exists() {

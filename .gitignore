@@ -1,5 +1,3 @@
 /target
 *.gguf
-*.bin
-*.safetensors
-.env
+*.bak

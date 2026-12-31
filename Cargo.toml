@@ -1,6 +1,13 @@
 [package]
 name = "scion"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+rust-version = "1.70"
+description = "Inspect and edit GGUF model files"
+license = "MIT"
 
 [dependencies]
+
+[[bin]]
+name = "scion"
+path = "src/main.rs"

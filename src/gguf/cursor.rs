@@ -156,10 +156,7 @@ mod tests {
         let mut data = Vec::new();
         data.extend_from_slice(&u64::MAX.to_le_bytes());
         let mut cursor = Cursor::new(&data[..]);
-        assert!(matches!(
-            cursor.string(),
-            Err(Error::StringTooLong { .. })
-        ));
+        assert!(matches!(cursor.string(), Err(Error::StringTooLong { .. })));
     }
 
     #[test]

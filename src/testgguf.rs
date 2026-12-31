@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! A small GGUF writer used by the tests, so none of them need a model file on
 //! disk. It writes the same layout a real writer does: header, metadata,
 //! tensor table, alignment padding, tensor data.
@@ -5,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::gguf::file::align_up;
 use crate::gguf::value::{
     TYPE_ARRAY, TYPE_BOOL, TYPE_FLOAT32, TYPE_INT32, TYPE_STRING, TYPE_UINT32, TYPE_UINT64,
 };
@@ -23,21 +25,15 @@ struct Tensor {
     data: Vec<u8>,
 }
 
-pub fn align_up(value: u64, alignment: u64) -> u64 {
-    if alignment == 0 {
-        return value;
-    }
-    let rest = value % alignment;
-    if rest == 0 {
-        value
-    } else {
-        value + alignment - rest
-    }
-}
-
 fn encode_string(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&(text.len() as u64).to_le_bytes());
     out.extend_from_slice(text.as_bytes());
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Builder {
@@ -65,33 +61,33 @@ impl Builder {
         self
     }
 
-    pub fn u32(mut self, key: &str, value: u32) -> Self {
+    pub fn u32(self, key: &str, value: u32) -> Self {
         self.raw_value(key, TYPE_UINT32, value.to_le_bytes().to_vec())
     }
 
-    pub fn u64(mut self, key: &str, value: u64) -> Self {
+    pub fn u64(self, key: &str, value: u64) -> Self {
         self.raw_value(key, TYPE_UINT64, value.to_le_bytes().to_vec())
     }
 
-    pub fn i32(mut self, key: &str, value: i32) -> Self {
+    pub fn i32(self, key: &str, value: i32) -> Self {
         self.raw_value(key, TYPE_INT32, value.to_le_bytes().to_vec())
     }
 
-    pub fn f32(mut self, key: &str, value: f32) -> Self {
+    pub fn f32(self, key: &str, value: f32) -> Self {
         self.raw_value(key, TYPE_FLOAT32, value.to_le_bytes().to_vec())
     }
 
-    pub fn bool(mut self, key: &str, value: bool) -> Self {
+    pub fn bool(self, key: &str, value: bool) -> Self {
         self.raw_value(key, TYPE_BOOL, vec![u8::from(value)])
     }
 
-    pub fn string(mut self, key: &str, value: &str) -> Self {
+    pub fn string(self, key: &str, value: &str) -> Self {
         let mut bytes = Vec::new();
         encode_string(&mut bytes, value);
         self.raw_value(key, TYPE_STRING, bytes)
     }
 
-    pub fn string_array(mut self, key: &str, values: &[&str]) -> Self {
+    pub fn string_array(self, key: &str, values: &[&str]) -> Self {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&TYPE_STRING.to_le_bytes());
         bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
@@ -216,7 +212,12 @@ pub fn sample() -> Builder {
         .u64("test.big", 9_000_000_000)
         .string_array("tokenizer.ggml.tokens", &["<unk>", "a", "bc", "def"])
         .tensor_f32("token_embd.weight", &[64, 8], &embd)
-        .tensor_raw("blk.0.attn_q.weight", &[64, 64], 2, vec![0u8; 64 * 64 / 32 * 18])
+        .tensor_raw(
+            "blk.0.attn_q.weight",
+            &[64, 64],
+            2,
+            vec![0u8; 64 * 64 / 32 * 18],
+        )
         .tensor_f16("blk.0.attn_norm.weight", &[64], &norm)
 }
 

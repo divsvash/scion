@@ -2,5 +2,6 @@
 
 pub mod cursor;
 pub mod error;
+pub mod file;
 pub mod tensor;
 pub mod value;

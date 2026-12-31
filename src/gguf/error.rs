@@ -8,19 +8,53 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
-    BadMagic { found: [u8; 4] },
-    UnsupportedVersion { version: u32 },
-    UnexpectedEof { offset: u64, needed: u64 },
-    UnknownValueType { offset: u64, type_id: u32 },
-    BadBool { offset: u64, byte: u8 },
-    InvalidUtf8 { offset: u64 },
-    StringTooLong { offset: u64, len: u64 },
-    ArrayTooDeep { offset: u64 },
-    BadTensorDims { name: String, reason: &'static str },
-    TensorSizeMismatch { name: String, declared: u64, expected: u64 },
-    UnknownTensor { name: String },
-    IndexOutOfRange { index: u64, elements: u64 },
-    UnsupportedEdit { type_name: String },
+    BadMagic {
+        found: [u8; 4],
+    },
+    UnsupportedVersion {
+        version: u32,
+    },
+    UnexpectedEof {
+        offset: u64,
+        needed: u64,
+    },
+    UnknownValueType {
+        offset: u64,
+        type_id: u32,
+    },
+    BadBool {
+        offset: u64,
+        byte: u8,
+    },
+    InvalidUtf8 {
+        offset: u64,
+    },
+    StringTooLong {
+        offset: u64,
+        len: u64,
+    },
+    ArrayTooDeep {
+        offset: u64,
+    },
+    BadTensorDims {
+        name: String,
+        reason: &'static str,
+    },
+    TensorSizeMismatch {
+        name: String,
+        declared: u64,
+        expected: u64,
+    },
+    UnknownTensor {
+        name: String,
+    },
+    IndexOutOfRange {
+        index: u64,
+        elements: u64,
+    },
+    UnsupportedEdit {
+        type_name: String,
+    },
     Cli(String),
 }
 

@@ -182,11 +182,7 @@ impl Value {
     /// the shape of an array.
     pub fn summary(&self) -> String {
         match self {
-            Value::Array(array) => format!(
-                "[{} x {}]",
-                array.len(),
-                type_name(array.element_type)
-            ),
+            Value::Array(array) => format!("[{} x {}]", array.len(), type_name(array.element_type)),
             other => other.render(true).unwrap_or_default(),
         }
     }
@@ -201,7 +197,12 @@ impl Value {
     fn write_fingerprint(&self, out: &mut String) {
         match self {
             Value::Array(array) => {
-                let _ = write!(out, "array<{}>[{}]", type_name(array.element_type), array.len());
+                let _ = write!(
+                    out,
+                    "array<{}>[{}]",
+                    type_name(array.element_type),
+                    array.len()
+                );
                 for item in &array.items {
                     out.push(',');
                     item.write_fingerprint(out);
@@ -241,8 +242,14 @@ mod tests {
             Value::F32(0.5)
         );
         assert_eq!(parse(TYPE_BOOL, &[1]).unwrap(), Value::Bool(true));
-        assert_eq!(parse(TYPE_UINT64, &9u64.to_le_bytes()).unwrap(), Value::U64(9));
-        assert_eq!(parse(TYPE_INT64, &(-9i64).to_le_bytes()).unwrap(), Value::I64(-9));
+        assert_eq!(
+            parse(TYPE_UINT64, &9u64.to_le_bytes()).unwrap(),
+            Value::U64(9)
+        );
+        assert_eq!(
+            parse(TYPE_INT64, &(-9i64).to_le_bytes()).unwrap(),
+            Value::I64(-9)
+        );
         assert_eq!(
             parse(TYPE_FLOAT64, &2.25f64.to_le_bytes()).unwrap(),
             Value::F64(2.25)
@@ -311,7 +318,10 @@ mod tests {
         }
         bytes.extend_from_slice(&TYPE_UINT8.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
-        assert!(matches!(parse(TYPE_ARRAY, &bytes), Err(Error::ArrayTooDeep { .. })));
+        assert!(matches!(
+            parse(TYPE_ARRAY, &bytes),
+            Err(Error::ArrayTooDeep { .. })
+        ));
     }
 
     #[test]

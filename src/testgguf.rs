@@ -212,26 +212,23 @@ pub fn sample() -> Builder {
         .u64("test.big", 9_000_000_000)
         .string_array("tokenizer.ggml.tokens", &["<unk>", "a", "bc", "def"])
         .tensor_f32("token_embd.weight", &[64, 8], &embd)
-        .tensor_raw(
-            "blk.0.attn_q.weight",
-            &[64, 64],
-            2,
-            vec![0u8; 64 * 64 / 32 * 18],
-        )
+        .tensor_raw("blk.0.attn_q.weight", &[64, 64], 2, q4_0_data(128))
         .tensor_f16("blk.0.attn_norm.weight", &[64], &norm)
 }
 
-/// IEEE 754 half precision, enough for building test tensors.
+/// Quantized blocks with a real scale and packed values, so an edit has
+/// something to change.
+pub fn q4_0_data(blocks: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(blocks * 18);
+    for block in 0..blocks {
+        data.extend_from_slice(&f16_bits(0.5).to_le_bytes());
+        for byte in 0..16 {
+            data.push(((block + byte) % 251) as u8);
+        }
+    }
+    data
+}
+
 pub fn f16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mantissa = bits & 0x7f_ffff;
-    if exponent <= 0 {
-        return sign;
-    }
-    if exponent >= 0x1f {
-        return sign | 0x7c00;
-    }
-    sign | ((exponent as u16) << 10) | ((mantissa >> 13) as u16)
+    crate::quant::f32_to_f16(value)
 }

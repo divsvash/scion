@@ -34,10 +34,9 @@ pub fn listing(gguf: &GgufFile, show_values: bool, limit: Option<usize>) -> Stri
     let mut out = String::new();
     for (key, value) in &gguf.metadata {
         let type_name = value.type_name();
-        let text = match value.render(show_values) {
-            Some(text) => text,
-            None => value.summary(),
-        };
+        // Arrays always print as a count on the key line; their contents go
+        // below, and only when asked for.
+        let text = value.summary();
         out.push_str(&format!("{key:<KEY_WIDTH$}  {type_name:<8} {text}\n"));
 
         if show_values {

@@ -2,6 +2,7 @@
 
 pub mod ablate;
 pub mod args;
+pub mod diff;
 pub mod info;
 pub mod ls;
 pub mod set;
@@ -34,6 +35,7 @@ fn command_usage(name: &str) -> Option<&'static str> {
         "show" => Some(show::USAGE),
         "set" => Some(set::USAGE),
         "ablate" => Some(ablate::USAGE),
+        "diff" => Some(diff::USAGE),
         _ => None,
     }
 }
@@ -74,6 +76,7 @@ where
         "show" => show::run(rest),
         "set" => set::run(rest),
         "ablate" => ablate::run(rest),
+        "diff" => diff::run(rest),
         other => {
             // `scion model.gguf` is the same as `scion info model.gguf`.
             if std::path::Path::new(other).exists() {

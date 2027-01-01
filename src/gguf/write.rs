@@ -167,7 +167,16 @@ pub fn write_backup(input: &Path) -> Result<PathBuf> {
         .and_then(|mut source| std::io::copy(&mut source, &mut backup))
         .and_then(|bytes| backup.sync_all().map(|()| bytes));
     match copied {
-        Ok(bytes) if bytes == fs::metadata(input)?.len() => Ok(target),
+        Ok(bytes) if bytes == fs::metadata(input)?.len() => {
+            // fs::copy used to carry the input's mode over; create_new makes the
+            // file with the process default, so give the backup the same mode as
+            // the file it protects rather than a looser one.
+            if let Err(err) = fs::set_permissions(&target, fs::metadata(input)?.permissions()) {
+                let _ = fs::remove_file(&target);
+                return Err(Error::Io(err));
+            }
+            Ok(target)
+        }
         Ok(_) => {
             let _ = fs::remove_file(&target);
             Err(Error::Cli(format!(
@@ -254,6 +263,22 @@ mod tests {
         assert!(err.to_string().contains("already exists"), "{err}");
         assert_eq!(fs::read(&backup).unwrap(), vec![1u8; 16]);
         assert_eq!(fs::read(&input.path).unwrap(), vec![2u8; 16]);
+        let _ = fs::remove_file(&backup);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_backup_keeps_the_inputs_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let input = TempFile::new("perms", &[1u8; 16]);
+        let backup = backup_path(&input.path);
+        let _ = fs::remove_file(&backup);
+        fs::set_permissions(&input.path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        write_backup(&input.path).unwrap();
+
+        let mode = fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the backup is as private as the input");
         let _ = fs::remove_file(&backup);
     }
 

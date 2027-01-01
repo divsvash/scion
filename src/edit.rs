@@ -17,6 +17,13 @@ pub struct WriteReport {
     pub path: PathBuf,
     pub blocks: usize,
     pub backup: Option<PathBuf>,
+    /// What the file holds for the worst of the values written. For a
+    /// quantized tensor this can differ from what was asked for, because the
+    /// block keeps its scale and the value has to land on one of the steps that
+    /// scale allows. With one value asked for, this is that value.
+    pub stored: f32,
+    /// The largest gap between a value asked for and the value stored.
+    pub worst_miss: f32,
 }
 
 /// The element range covering one attention head of a weight matrix.
@@ -53,14 +60,55 @@ pub fn head_span(tensor: &TensorInfo, head: u64, heads: u64) -> Result<Range<u64
     Ok(start..start + head_dim * width)
 }
 
-/// Read the blocks a span touches, rewrite the values inside them, and return
-/// patches for the ones that actually changed.
-pub fn patch_span(
+/// Byte patches for an edit, plus what the edit really stores.
+#[derive(Debug)]
+pub struct Planned {
+    pub patches: Vec<Patch>,
+    pub stored: f32,
+    pub worst_miss: f32,
+}
+
+/// A block being rewritten: its position, how it began, and how it looks now.
+struct OpenBlock {
+    index: u64,
+    offset: u64,
+    before: Vec<u8>,
+    block: Vec<u8>,
+}
+
+fn close(open: Option<OpenBlock>, patches: &mut Vec<Patch>) {
+    if let Some(open) = open {
+        if open.block != open.before {
+            patches.push(Patch {
+                offset: open.offset,
+                bytes: open.block,
+            });
+        }
+    }
+}
+
+/// How far `stored` is from `asked`; infinite when one is NaN and the other not.
+fn miss(asked: f32, stored: f32) -> f32 {
+    if asked == stored || (asked.is_nan() && stored.is_nan()) {
+        0.0
+    } else if asked.is_nan() || stored.is_nan() {
+        f32::INFINITY
+    } else {
+        (asked - stored).abs()
+    }
+}
+
+/// Rewrite the values in `spans` (ascending, not overlapping) and return a
+/// patch for every block that actually changed.
+///
+/// Each block is read once and rewritten once, even when several spans touch
+/// it, so two ranges that share a block cannot undo each other.
+pub fn plan_spans(
     file: &GgufFile,
     tensor: &TensorInfo,
-    span: Range<u64>,
+    spans: &[Range<u64>],
     value: f32,
-) -> Result<Vec<Patch>> {
+) -> Result<Planned> {
     let layout: Layout = tensor
         .element_type
         .layout()
@@ -70,43 +118,82 @@ pub fn patch_span(
     let elements = tensor
         .n_elements()
         .ok_or_else(|| Error::Cli(format!("tensor \"{}\" has an unusable shape", tensor.name)))?;
-    if span.end > elements {
-        return Err(Error::IndexOutOfRange {
-            index: span.end.saturating_sub(1),
-            elements,
-        });
-    }
-    if span.start >= span.end {
-        return Ok(Vec::new());
+    let mut previous_end = 0;
+    for span in spans {
+        if span.end > elements {
+            return Err(Error::IndexOutOfRange {
+                index: span.end.saturating_sub(1),
+                elements,
+            });
+        }
+        if span.start >= span.end {
+            continue;
+        }
+        if span.start < previous_end {
+            return Err(Error::Cli(
+                "internal error: edit ranges must be ascending and not overlap".to_string(),
+            ));
+        }
+        previous_end = span.end;
     }
 
     let mut handle = File::open(&file.path)?;
     let base = file.tensor_offset(tensor);
     let mut patches = Vec::new();
-    let mut index = span.start;
-    while index < span.end {
-        let block_index = index / layout.block_size;
-        let first = index - block_index * layout.block_size;
-        let count = (layout.block_size - first).min(span.end - index);
-        let offset = base + block_index * layout.block_bytes;
-
-        let mut block = vec![0u8; layout.block_bytes as usize];
-        handle.seek(SeekFrom::Start(offset))?;
-        handle.read_exact(&mut block)?;
-
-        let before = block.clone();
-        for step in 0..count {
-            quant::set_in_block(&mut block, layout, first + step, value)?;
+    let mut open: Option<OpenBlock> = None;
+    let mut stored = value;
+    let mut worst_miss = 0.0f32;
+    for span in spans {
+        let mut index = span.start;
+        while index < span.end {
+            let block_index = index / layout.block_size;
+            if open.as_ref().map(|block| block.index) != Some(block_index) {
+                close(open.take(), &mut patches);
+                let offset = base + block_index * layout.block_bytes;
+                let mut block = vec![0u8; layout.block_bytes as usize];
+                handle.seek(SeekFrom::Start(offset))?;
+                handle.read_exact(&mut block)?;
+                open = Some(OpenBlock {
+                    index: block_index,
+                    offset,
+                    before: block.clone(),
+                    block,
+                });
+            }
+            let current = open.as_mut().expect("a block was just opened");
+            let first = index - block_index * layout.block_size;
+            let count = (layout.block_size - first).min(span.end - index);
+            for step in 0..count {
+                quant::set_in_block(&mut current.block, layout, first + step, value)?;
+                let back = quant::get_in_block(&current.block, layout, first + step)?;
+                // Keep the value with the largest miss, so a report names the
+                // one that came out worst rather than whichever was last.
+                let step_miss = miss(value, back);
+                if step_miss >= worst_miss {
+                    worst_miss = step_miss;
+                    stored = back;
+                }
+            }
+            index += count;
         }
-        if block != before {
-            patches.push(Patch {
-                offset,
-                bytes: block,
-            });
-        }
-        index += count;
     }
-    Ok(patches)
+    close(open.take(), &mut patches);
+    Ok(Planned {
+        patches,
+        stored,
+        worst_miss,
+    })
+}
+
+/// Read the blocks a span touches, rewrite the values inside them, and return
+/// patches for the ones that actually changed.
+pub fn patch_span(
+    file: &GgufFile,
+    tensor: &TensorInfo,
+    span: Range<u64>,
+    value: f32,
+) -> Result<Vec<Patch>> {
+    Ok(plan_spans(file, tensor, &[span], value)?.patches)
 }
 
 /// Apply a span edit to a new file, or in place after writing a backup.
@@ -118,24 +205,41 @@ pub fn write_span(
     destination: Destination,
     force: bool,
 ) -> Result<WriteReport> {
-    let patches = patch_span(file, tensor, span, value)?;
-    let blocks = patches.len();
+    write_spans(file, tensor, &[span], value, destination, force)
+}
+
+/// Like `write_span`, for several ranges at once.
+pub fn write_spans(
+    file: &GgufFile,
+    tensor: &TensorInfo,
+    spans: &[Range<u64>],
+    value: f32,
+    destination: Destination,
+    force: bool,
+) -> Result<WriteReport> {
+    let planned = plan_spans(file, tensor, spans, value)?;
+    let blocks = planned.patches.len();
+    let (stored, worst_miss) = (planned.stored, planned.worst_miss);
     match destination {
         Destination::NewFile(target) => {
-            write::copy_with_patches(&file.path, &target, &patches, force)?;
+            write::copy_with_patches(&file.path, &target, &planned.patches, force)?;
             Ok(WriteReport {
                 path: target,
                 blocks,
                 backup: None,
+                stored,
+                worst_miss,
             })
         }
         Destination::InPlace => {
             let backup = write::write_backup(&file.path)?;
-            write::apply_in_place(&file.path, &patches)?;
+            write::apply_in_place(&file.path, &planned.patches)?;
             Ok(WriteReport {
                 path: file.path.clone(),
                 blocks,
                 backup: Some(backup),
+                stored,
+                worst_miss,
             })
         }
     }
@@ -299,10 +403,34 @@ mod tests {
         let _ = Builder::new();
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("scion-{name}-{}.gguf", std::process::id()))
+    }
+
+    /// Every value of a tensor, read back through the block layout.
+    fn read_values(path: &std::path::Path, tensor_name: &str) -> Vec<f32> {
+        let gguf = GgufFile::open(path).unwrap();
+        let tensor = gguf.tensor(tensor_name).unwrap();
+        let layout = tensor.element_type.layout().unwrap();
+        let base = gguf.tensor_offset(tensor);
+        let mut handle = File::open(path).unwrap();
+        let mut block = vec![0u8; layout.block_bytes as usize];
+        let mut values = Vec::new();
+        for index in 0..tensor.n_elements().unwrap() {
+            if index % layout.block_size == 0 {
+                let offset = base + index / layout.block_size * layout.block_bytes;
+                handle.seek(SeekFrom::Start(offset)).unwrap();
+                handle.read_exact(&mut block).unwrap();
+            }
+            values.push(quant::get_in_block(&block, layout, index % layout.block_size).unwrap());
+        }
+        values
+    }
+
     #[test]
     fn a_k_quant_block_is_patched_where_the_tensor_puts_it() {
         let file = TempFile::new(
-            "kquant",
+            "kpatch",
             &sample()
                 .tensor_raw("blk.0.ffn_down.weight", &[256], 12, q4_k_data(1))
                 .build(),
@@ -321,5 +449,121 @@ mod tests {
             .collect();
         assert_eq!(changed.len(), 1, "one packed byte, not the whole block");
         assert!(changed[0] >= 16, "the scales and mins are left alone");
+    }
+
+    #[test]
+    fn several_ranges_in_one_block_all_land() {
+        let file = TempFile::new("shared", &sample().build());
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let tensor = gguf.tensor("blk.0.attn_q.weight").unwrap().clone();
+        let before = read_values(&file.path, "blk.0.attn_q.weight");
+        // 0..4 and 8..12 share the first block, 40..44 is in the second.
+        let spans = [0..4, 8..12, 40..44];
+        let output = scratch("shared");
+        write_spans(
+            &gguf,
+            &tensor,
+            &spans,
+            0.0,
+            Destination::NewFile(output.clone()),
+            true,
+        )
+        .unwrap();
+        let after = read_values(&output, "blk.0.attn_q.weight");
+        for index in 0..before.len() {
+            if spans.iter().any(|span| span.contains(&(index as u64))) {
+                assert_eq!(after[index], 0.0, "index {index}");
+            } else {
+                assert_eq!(after[index], before[index], "index {index}");
+            }
+        }
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn ranges_that_are_out_of_order_or_overlap_are_refused() {
+        let file = TempFile::new("order", &sample().build());
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let tensor = gguf.tensor("blk.0.attn_q.weight").unwrap();
+        assert!(plan_spans(&gguf, tensor, &[8..12, 0..4], 0.0).is_err());
+        assert!(plan_spans(&gguf, tensor, &[0..8, 4..12], 0.0).is_err());
+        assert!(plan_spans(&gguf, tensor, &[0..4, 8..12], 0.0).is_ok());
+    }
+
+    #[test]
+    fn the_report_says_what_was_really_stored() {
+        let file = TempFile::new("stored", &sample().build());
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let output = scratch("stored");
+
+        // Q4_0 with scale 0.5 tops out at 3.5, whatever is asked for.
+        let q4 = gguf.tensor("blk.0.attn_q.weight").unwrap().clone();
+        let report = write_span(
+            &gguf,
+            &q4,
+            0..1,
+            100.0,
+            Destination::NewFile(output.clone()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.stored, 3.5);
+        assert_eq!(report.worst_miss, 96.5);
+
+        // A value an F32 tensor can hold is stored exactly.
+        let f32_tensor = gguf.tensor("token_embd.weight").unwrap().clone();
+        let report = write_span(
+            &gguf,
+            &f32_tensor,
+            5..6,
+            42.5,
+            Destination::NewFile(output.clone()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.stored, 42.5);
+        assert_eq!(report.worst_miss, 0.0);
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn zero_is_not_always_reachable_in_an_offset_block() {
+        // Q4_1 values are d * q + m. With d near 0.3 and m = -1 the steps next
+        // to zero are about -0.1 and 0.2, so 0 itself cannot be stored.
+        let mut data = Vec::new();
+        data.extend_from_slice(&crate::testgguf::f16_bits(0.3).to_le_bytes());
+        data.extend_from_slice(&crate::testgguf::f16_bits(-1.0).to_le_bytes());
+        data.extend_from_slice(&[0x55u8; 16]);
+        let bytes = Builder::new()
+            .string("general.architecture", "llama")
+            .tensor_raw("t.weight", &[32], 3, data)
+            .build();
+        let file = TempFile::new("q41", &bytes);
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let tensor = gguf.tensor("t.weight").unwrap().clone();
+        let first_value = 0..1;
+        let planned = plan_spans(&gguf, &tensor, &[first_value], 0.0).unwrap();
+        assert_ne!(planned.stored, 0.0);
+        assert!(planned.worst_miss > 0.05 && planned.worst_miss < 0.2);
+    }
+
+    #[test]
+    fn a_second_in_place_edit_is_refused_and_changes_nothing() {
+        let file = TempFile::new("twice", &sample().build());
+        let backup = write::backup_path(&file.path);
+        let _ = std::fs::remove_file(&backup);
+        let original = std::fs::read(&file.path).unwrap();
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let tensor = gguf.tensor("token_embd.weight").unwrap().clone();
+
+        write_span(&gguf, &tensor, 0..1, -1.0, Destination::InPlace, false).unwrap();
+        let after_first = std::fs::read(&file.path).unwrap();
+        assert_ne!(after_first, original);
+
+        let err = write_span(&gguf, &tensor, 1..2, -2.0, Destination::InPlace, false).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&file.path).unwrap(), after_first);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        let _ = std::fs::remove_file(&backup);
     }
 }

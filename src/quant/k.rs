@@ -14,6 +14,7 @@
 //! moving a scale would move the other 255 values with it.
 
 mod q4_k;
+mod q5_k;
 
 use crate::gguf::error::{Error, Result};
 
@@ -21,6 +22,7 @@ use crate::gguf::error::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Q4K,
+    Q5K,
 }
 
 impl Kind {
@@ -29,6 +31,7 @@ impl Kind {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "Q4_K" => Kind::Q4K,
+            "Q5_K" => Kind::Q5K,
             _ => return None,
         })
     }
@@ -36,6 +39,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Q4K => "Q4_K",
+            Kind::Q5K => "Q5_K",
         }
     }
 }
@@ -44,6 +48,7 @@ impl Kind {
 pub fn get(block: &[u8], kind: Kind, index: usize) -> f32 {
     match kind {
         Kind::Q4K => q4_k::get(block, index),
+        Kind::Q5K => q5_k::get(block, index),
     }
 }
 
@@ -51,6 +56,7 @@ pub fn get(block: &[u8], kind: Kind, index: usize) -> f32 {
 pub fn set(block: &mut [u8], kind: Kind, index: usize, value: f32) -> Result<()> {
     match kind {
         Kind::Q4K => q4_k::set(block, index, value),
+        Kind::Q5K => q5_k::set(block, index, value),
     }
 }
 

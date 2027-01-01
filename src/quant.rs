@@ -5,6 +5,12 @@
 //! existing scale, so every other value in the block keeps the exact bits it
 //! had. That is what makes editing a quantized file a surgical change rather
 //! than a requantization.
+//!
+//! The 32 value blocks of the older types live in this module. The 256 value
+//! K-quant super-blocks, whose scales are packed into bit fields of their own,
+//! live in [`k`].
+
+pub mod k;
 
 use crate::ggml::Layout;
 use crate::gguf::error::{Error, Result};
@@ -107,11 +113,14 @@ pub fn get_in_block(block: &[u8], layout: Layout, index: u64) -> Result<f32> {
             let m = f16_to_f32(read_u16(block, 2));
             d * five_bits(block, 8, 4, at) as f32 + m
         }
-        other => {
-            return Err(Error::UnsupportedEdit {
-                type_name: other.to_string(),
-            })
-        }
+        other => match k::Kind::from_name(other) {
+            Some(kind) => return Ok(k::get(block, kind, at)),
+            None => {
+                return Err(Error::UnsupportedEdit {
+                    type_name: other.to_string(),
+                })
+            }
+        },
     })
 }
 
@@ -182,11 +191,14 @@ pub fn set_in_block(block: &mut [u8], layout: Layout, index: u64, value: f32) ->
             let mask = 1u8 << (at % 8);
             block[at_byte] = (block[at_byte] & !mask) | (bit << (at % 8));
         }
-        other => {
-            return Err(Error::UnsupportedEdit {
-                type_name: other.to_string(),
-            })
-        }
+        other => match k::Kind::from_name(other) {
+            Some(kind) => return k::set(block, kind, at, value),
+            None => {
+                return Err(Error::UnsupportedEdit {
+                    type_name: other.to_string(),
+                })
+            }
+        },
     }
     Ok(())
 }
@@ -296,10 +308,28 @@ mod tests {
     }
 
     #[test]
-    fn k_quants_are_refused_with_a_clear_message() {
+    fn i_quants_are_refused_with_a_clear_message() {
+        let iq2 = layout("IQ2_XS");
+        let mut block = vec![0u8; 74];
+        let err = set_in_block(&mut block, iq2, 0, 1.0).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("cannot edit IQ2_XS"), "{message}");
+        assert!(message.contains("not supported yet"), "{message}");
+        assert!(get_in_block(&block, iq2, 0).is_err());
+    }
+
+    #[test]
+    fn k_quant_values_go_through_the_super_block_layout() {
         let q4_k = layout("Q4_K");
         let mut block = vec![0u8; 144];
-        let err = set_in_block(&mut block, q4_k, 0, 1.0).unwrap_err();
-        assert!(err.to_string().contains("cannot edit Q4_K"));
+        write_u16(&mut block, 0, f32_to_f16(1.0));
+        write_u16(&mut block, 2, f32_to_f16(0.0));
+        // Every sub-block scale is 17, so one level of the grid is 17.
+        for byte in block.iter_mut().take(16).skip(4) {
+            *byte = 0x11;
+        }
+        set_in_block(&mut block, q4_k, 33, 34.0).unwrap();
+        assert_eq!(get_in_block(&block, q4_k, 33).unwrap(), 34.0);
+        assert_eq!(get_in_block(&block, q4_k, 32).unwrap(), 0.0);
     }
 }

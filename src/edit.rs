@@ -144,7 +144,7 @@ pub fn write_span(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testgguf::{sample, Builder, TempFile};
+    use crate::testgguf::{q4_k_data, sample, Builder, TempFile};
 
     #[test]
     fn setting_a_value_writes_a_new_file_and_leaves_the_input_alone() {
@@ -289,13 +289,37 @@ mod tests {
 
     #[test]
     fn editing_a_type_that_is_not_supported_says_so() {
-        let file = TempFile::new("kquant", &sample().build());
+        let file = TempFile::new("iquant", &sample().build());
         let gguf = GgufFile::open(&file.path).unwrap();
         let tensor = gguf.tensor("token_embd.weight").unwrap();
-        let mut k_tensor = tensor.clone();
-        k_tensor.element_type = crate::ggml::ElementType::from_id(12);
-        let err = patch_span(&gguf, &k_tensor, 0..1, 0.0).unwrap_err();
-        assert!(err.to_string().contains("Q4_K"));
+        let mut i_tensor = tensor.clone();
+        i_tensor.element_type = crate::ggml::ElementType::from_id(17);
+        let err = patch_span(&gguf, &i_tensor, 0..1, 0.0).unwrap_err();
+        assert!(err.to_string().contains("IQ2_XS"));
         let _ = Builder::new();
+    }
+
+    #[test]
+    fn a_k_quant_block_is_patched_where_the_tensor_puts_it() {
+        let file = TempFile::new(
+            "kquant",
+            &sample()
+                .tensor_raw("blk.0.ffn_down.weight", &[256], 12, q4_k_data(1))
+                .build(),
+        );
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let tensor = gguf.tensor("blk.0.ffn_down.weight").unwrap().clone();
+        let patches = patch_span(&gguf, &tensor, 40..41, 0.0).unwrap();
+
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].offset, gguf.tensor_offset(&tensor));
+        assert_eq!(patches[0].bytes.len(), 144);
+        let original = std::fs::read(&file.path).unwrap();
+        let start = patches[0].offset as usize;
+        let changed: Vec<usize> = (0..144)
+            .filter(|at| original[start + at] != patches[0].bytes[*at])
+            .collect();
+        assert_eq!(changed.len(), 1, "one packed byte, not the whole block");
+        assert!(changed[0] >= 16, "the scales and mins are left alone");
     }
 }

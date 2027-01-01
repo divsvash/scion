@@ -5,6 +5,10 @@ use std::io;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What `set` and `ablate` can write, named in the message that refuses the
+/// rest.
+const EDITABLE: &str = "F32, F16, BF16, F64, I8, I16, I32, I64, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q4_K";
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -54,6 +58,12 @@ pub enum Error {
     },
     UnsupportedEdit {
         type_name: String,
+    },
+    OutOfReach {
+        type_name: String,
+        value: f32,
+        low: f32,
+        high: f32,
     },
     CantStore {
         type_name: String,
@@ -111,9 +121,24 @@ impl fmt::Display for Error {
                 f,
                 "index {index} is outside the tensor, which has {elements} elements"
             ),
-            Error::UnsupportedEdit { type_name } => write!(
+            Error::UnsupportedEdit { type_name } => {
+                if type_name.starts_with("IQ") {
+                    write!(
+                        f,
+                        "cannot edit {type_name} blocks: i-quant blocks are not supported yet. scion edits {EDITABLE}"
+                    )
+                } else {
+                    write!(f, "cannot edit {type_name} blocks: scion edits {EDITABLE}")
+                }
+            }
+            Error::OutOfReach {
+                type_name,
+                value,
+                low,
+                high,
+            } => write!(
                 f,
-                "cannot edit {type_name} blocks yet: scion edits F32, F16, BF16, F64, I8, I16, I32, I64, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0"
+                "cannot store {value} in a {type_name} block: this block's scale and min only reach {low} to {high}, and moving them would change every other value in the block"
             ),
             Error::CantStore { type_name, value } => write!(
                 f,

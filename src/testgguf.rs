@@ -229,6 +229,23 @@ pub fn q4_0_data(blocks: usize) -> Vec<u8> {
     data
 }
 
+/// Q4_K super-blocks with a super-block scale, eight sub-block scales and mins
+/// packed into their twelve byte field, and a different quant in every nibble.
+pub fn q4_k_data(blocks: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(blocks * 144);
+    for block in 0..blocks {
+        data.extend_from_slice(&f16_bits(0.5).to_le_bytes());
+        data.extend_from_slice(&f16_bits(0.25).to_le_bytes());
+        for byte in 4..16 {
+            data.push((byte as u8).wrapping_mul(0x11));
+        }
+        for byte in 16..144 {
+            data.push((byte as u8).wrapping_mul(7).wrapping_add(block as u8));
+        }
+    }
+    data
+}
+
 pub fn f16_bits(value: f32) -> u16 {
     crate::quant::f32_to_f16(value)
 }

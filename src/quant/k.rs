@@ -15,6 +15,7 @@
 
 mod q4_k;
 mod q5_k;
+mod q6_k;
 
 use crate::gguf::error::{Error, Result};
 
@@ -23,6 +24,7 @@ use crate::gguf::error::{Error, Result};
 pub enum Kind {
     Q4K,
     Q5K,
+    Q6K,
 }
 
 impl Kind {
@@ -32,6 +34,7 @@ impl Kind {
         Some(match name {
             "Q4_K" => Kind::Q4K,
             "Q5_K" => Kind::Q5K,
+            "Q6_K" => Kind::Q6K,
             _ => return None,
         })
     }
@@ -40,6 +43,7 @@ impl Kind {
         match self {
             Kind::Q4K => "Q4_K",
             Kind::Q5K => "Q5_K",
+            Kind::Q6K => "Q6_K",
         }
     }
 }
@@ -49,6 +53,7 @@ pub fn get(block: &[u8], kind: Kind, index: usize) -> f32 {
     match kind {
         Kind::Q4K => q4_k::get(block, index),
         Kind::Q5K => q5_k::get(block, index),
+        Kind::Q6K => q6_k::get(block, index),
     }
 }
 
@@ -57,6 +62,7 @@ pub fn set(block: &mut [u8], kind: Kind, index: usize, value: f32) -> Result<()>
     match kind {
         Kind::Q4K => q4_k::set(block, index, value),
         Kind::Q5K => q5_k::set(block, index, value),
+        Kind::Q6K => q6_k::set(block, index, value),
     }
 }
 

@@ -17,6 +17,10 @@ Rewrites one value inside a tensor and writes the result to a new file, which
 is named <file>.edited.gguf unless --out says otherwise. --in-place edits the
 file itself and writes <file>.bak first. The index counts values from 0 in the
 order the tensor stores them.
+
+A quantized block keeps its scale, so a value that does not fit is stored as
+the nearest one that does. The line printed afterwards shows what the file
+really holds, and a warning says when that is not the value you asked for.
 ";
 
 pub fn run(raw: &[OsString]) -> Result<ExitCode> {
@@ -57,14 +61,23 @@ pub fn run(raw: &[OsString]) -> Result<ExitCode> {
         args.has("force"),
     )?;
 
+    // Report what the file now holds. A quantized block keeps its scale, so a
+    // value that does not fit is stored as the nearest one that does.
     println!(
-        "{}[{}] = {} ({}) in {}",
+        "{}[{}] = {} ({}), {} block(s) changed",
         tensor.name,
         format::count(index),
-        value,
+        report.stored,
         tensor.element_type.name(),
         format::count(report.blocks as u64)
     );
+    if report.worst_miss > 0.0 {
+        eprintln!(
+            "warning: you asked for {value} but the file holds {}; {} cannot store that exactly",
+            report.stored,
+            tensor.element_type.name()
+        );
+    }
     println!("wrote {}", report.path.display());
     if let Some(backup) = report.backup {
         println!("backup at {}", backup.display());

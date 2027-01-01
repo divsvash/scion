@@ -26,11 +26,47 @@ pub struct WriteReport {
     pub worst_miss: f32,
 }
 
-/// The element range covering one attention head of a weight matrix.
+/// Which way a head is laid out inside a weight matrix.
 ///
-/// `dims[0]` is the input width and `dims[1]` the output width, so each output
-/// row belongs to one head: head `h` owns `dims[1] / heads` consecutive rows.
-pub fn head_span(tensor: &TensorInfo, head: u64, heads: u64) -> Result<Range<u64>> {
+/// `dims[0]` is the input width and `dims[1]` the output width. The query, key
+/// and value weights produce one head per run of output rows. The attention
+/// output weight is the other way round: it consumes the heads side by side,
+/// so a head is a run of input columns inside every row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    Rows,
+    Cols,
+}
+
+impl Axis {
+    pub fn parse(text: &str) -> Result<Axis> {
+        match text {
+            "rows" => Ok(Axis::Rows),
+            "cols" => Ok(Axis::Cols),
+            other => Err(Error::Cli(format!(
+                "--axis {other} is not understood: use rows or cols"
+            ))),
+        }
+    }
+
+    /// The axis a head lives on for the tensor with this name.
+    pub fn default_for(tensor_name: &str) -> Axis {
+        if tensor_name.contains("attn_output") {
+            Axis::Cols
+        } else {
+            Axis::Rows
+        }
+    }
+}
+
+/// The element ranges covering one attention head of a weight matrix, in
+/// ascending order.
+pub fn head_spans(
+    tensor: &TensorInfo,
+    head: u64,
+    heads: u64,
+    axis: Axis,
+) -> Result<Vec<Range<u64>>> {
     if heads == 0 {
         return Err(Error::Cli("--heads must be at least 1".to_string()));
     }
@@ -39,25 +75,57 @@ pub fn head_span(tensor: &TensorInfo, head: u64, heads: u64) -> Result<Range<u64
             "--head {head} is out of range: this tensor has {heads} heads, numbered from 0"
         )));
     }
-    let width = *tensor
-        .dims
-        .first()
-        .ok_or_else(|| Error::Cli(format!("tensor \"{}\" has no shape", tensor.name)))?;
-    let rows = *tensor.dims.get(1).ok_or_else(|| {
-        Error::Cli(format!(
-            "tensor \"{}\" is one dimensional, so it has no attention heads",
-            tensor.name
-        ))
-    })?;
-    if rows % heads != 0 {
+    if tensor.dims.len() != 2 {
         return Err(Error::Cli(format!(
-            "tensor \"{}\" has {rows} output rows, which does not divide into {heads} heads",
-            tensor.name
+            "tensor \"{}\" has {} dimension(s); head ablation needs a 2-D weight matrix",
+            tensor.name,
+            tensor.dims.len()
         )));
     }
-    let head_dim = rows / heads;
-    let start = head * head_dim * width;
-    Ok(start..start + head_dim * width)
+    // An unknown type cannot be edited, and refusing here also stops a corrupt
+    // shape from asking for an absurd number of ranges.
+    if tensor.element_type.layout().is_none() {
+        return Err(Error::UnsupportedEdit {
+            type_name: tensor.element_type.name(),
+        });
+    }
+    tensor
+        .n_elements()
+        .ok_or_else(|| Error::Cli(format!("tensor \"{}\" has an unusable shape", tensor.name)))?;
+    let (width, rows) = (tensor.dims[0], tensor.dims[1]);
+    match axis {
+        Axis::Rows => {
+            if rows % heads != 0 {
+                return Err(Error::Cli(format!(
+                    "tensor \"{}\" has {rows} output rows, which does not divide into {heads} heads",
+                    tensor.name
+                )));
+            }
+            let head_dim = rows / heads;
+            let start = head * head_dim * width;
+            Ok(std::iter::once(start..start + head_dim * width).collect())
+        }
+        Axis::Cols => {
+            if width % heads != 0 {
+                return Err(Error::Cli(format!(
+                    "tensor \"{}\" has {width} input columns, which does not divide into {heads} heads",
+                    tensor.name
+                )));
+            }
+            let head_dim = width / heads;
+            Ok((0..rows)
+                .map(|row| {
+                    let start = row * width + head * head_dim;
+                    start..start + head_dim
+                })
+                .collect())
+        }
+    }
+}
+
+/// The single range covering one head along the output rows.
+pub fn head_span(tensor: &TensorInfo, head: u64, heads: u64) -> Result<Range<u64>> {
+    Ok(head_spans(tensor, head, heads, Axis::Rows)?.remove(0))
 }
 
 /// Byte patches for an edit, plus what the edit really stores.
@@ -428,6 +496,49 @@ mod tests {
     }
 
     #[test]
+    fn an_attention_output_head_is_a_run_of_columns_in_every_row() {
+        let file = TempFile::new("cols", &sample().build());
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let tensor = gguf.tensor("blk.0.attn_q.weight").unwrap(); // 64 wide, 64 rows
+        let spans = head_spans(tensor, 1, 4, Axis::Cols).unwrap();
+        assert_eq!(spans.len(), 64);
+        assert_eq!(spans[0], 16..32);
+        assert_eq!(spans[1], 64 + 16..64 + 32);
+        assert_eq!(Axis::default_for("blk.3.attn_output.weight"), Axis::Cols);
+        assert_eq!(Axis::default_for("blk.3.attn_v.weight"), Axis::Rows);
+        assert_eq!(Axis::default_for("blk.3.attn_q.weight"), Axis::Rows);
+    }
+
+    #[test]
+    fn ablating_columns_zeroes_that_head_in_every_row_and_nothing_else() {
+        let file = TempFile::new("colzero", &sample().build());
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let tensor = gguf.tensor("blk.0.attn_q.weight").unwrap().clone();
+        let before = read_values(&file.path, "blk.0.attn_q.weight");
+        // Eight heads of 8 columns: head 3 owns columns 24..32 of each row.
+        let spans = head_spans(&tensor, 3, 8, Axis::Cols).unwrap();
+        let output = scratch("colzero");
+        write_spans(
+            &gguf,
+            &tensor,
+            &spans,
+            0.0,
+            Destination::NewFile(output.clone()),
+            true,
+        )
+        .unwrap();
+        let after = read_values(&output, "blk.0.attn_q.weight");
+        for (index, (was, now)) in before.iter().zip(&after).enumerate() {
+            if (24..32).contains(&(index % 64)) {
+                assert_eq!(*now, 0.0, "index {index}");
+            } else {
+                assert_eq!(now, was, "index {index}");
+            }
+        }
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
     fn a_k_quant_block_is_patched_where_the_tensor_puts_it() {
         let file = TempFile::new(
             "kpatch",
@@ -545,6 +656,28 @@ mod tests {
         let planned = plan_spans(&gguf, &tensor, &[first_value], 0.0).unwrap();
         assert_ne!(planned.stored, 0.0);
         assert!(planned.worst_miss > 0.05 && planned.worst_miss < 0.2);
+    }
+
+    #[test]
+    fn head_ablation_refuses_what_it_cannot_do_right() {
+        let bytes = Builder::new()
+            .string("general.architecture", "llama")
+            .tensor_f32("experts.weight", &[32, 2, 2], &[0.0; 128])
+            .tensor_raw("future.weight", &[32, 2], 250, vec![0u8; 64])
+            .tensor_f32("norm.weight", &[32], &[0.0; 32])
+            .build();
+        let file = TempFile::new("refuse", &bytes);
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let experts = gguf.tensor("experts.weight").unwrap();
+        let future = gguf.tensor("future.weight").unwrap();
+        let norm = gguf.tensor("norm.weight").unwrap();
+        // Three dimensions: only the first matrix would have been touched.
+        assert!(head_spans(experts, 0, 2, Axis::Rows).is_err());
+        assert!(matches!(
+            head_spans(future, 0, 2, Axis::Rows),
+            Err(Error::UnsupportedEdit { .. })
+        ));
+        assert!(head_spans(norm, 0, 2, Axis::Rows).is_err());
     }
 
     #[test]

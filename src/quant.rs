@@ -23,14 +23,12 @@ pub fn f16_to_f32(bits: u16) -> f32 {
         if mantissa == 0 {
             sign
         } else {
-            let mut exponent = -1i32;
-            let mut mantissa = mantissa;
-            while mantissa & 0x0400 == 0 {
-                mantissa <<= 1;
-                exponent -= 1;
-            }
-            let mantissa = mantissa & 0x03ff;
-            let exponent = (exponent + 15 + 127) as u32;
+            // A subnormal is mantissa * 2^-24. Shift the top set bit up to bit
+            // 10 (the implicit one of a normal number); each shift lowers the
+            // exponent by one, starting from 2^-14.
+            let shift = mantissa.leading_zeros() - 21;
+            let mantissa = (mantissa << shift) & 0x03ff;
+            let exponent = 127 - 14 - shift;
             sign | (exponent << 23) | (mantissa << 13)
         }
     } else if exponent == 0x1f {
@@ -50,25 +48,30 @@ pub fn f32_to_f16(value: f32) -> u16 {
         let payload = if mantissa != 0 { 0x0200 } else { 0 };
         return sign | 0x7c00 | payload;
     }
-    let mut half_exponent = exponent - 127 + 15;
+    let half_exponent = exponent - 127 + 15;
     if half_exponent >= 0x1f {
         return sign | 0x7c00;
     }
+    // Rounding is to nearest, ties to even, like the hardware conversion. A
+    // round up that carries out of the mantissa lands in the next exponent,
+    // and past the largest finite value that carry becomes infinity (0x7c00).
     if half_exponent <= 0 {
+        // Zero or a subnormal half: fewer mantissa bits survive.
         if half_exponent < -10 {
             return sign;
         }
-        let mantissa = (mantissa | 0x80_0000) >> (1 - half_exponent);
-        return sign | ((mantissa + 0x1000) >> 13) as u16;
+        let full = mantissa | 0x80_0000;
+        let shift = (14 - half_exponent) as u32;
+        let half = full >> shift;
+        let rest = full & ((1 << shift) - 1);
+        let halfway = 1 << (shift - 1);
+        let up = rest > halfway || (rest == halfway && half & 1 == 1);
+        return sign | (half + u32::from(up)) as u16;
     }
-    let rounded = mantissa + 0x1000;
-    if rounded & 0x80_0000 != 0 {
-        half_exponent += 1;
-        if half_exponent >= 0x1f {
-            return sign | 0x7c00;
-        }
-    }
-    sign | ((half_exponent as u16) << 10) | ((rounded >> 13) as u16 & 0x03ff)
+    let half = ((half_exponent as u32) << 10) | (mantissa >> 13);
+    let rest = mantissa & 0x1fff;
+    let up = rest > 0x1000 || (rest == 0x1000 && half & 1 == 1);
+    sign | (half + u32::from(up)) as u16
 }
 
 fn read_u16(block: &[u8], at: usize) -> u16 {
@@ -246,6 +249,78 @@ mod tests {
         for value in [0.0f32, 1.0, -1.0, 0.5, 2.25, 1000.0, -0.0625] {
             let bits = f32_to_f16(value);
             assert_eq!(f16_to_f32(bits), value, "value {value}");
+        }
+    }
+
+    /// What a half precision bit pattern means, worked out the long way from
+    /// the format definition, in f64 so nothing rounds.
+    fn half_reference(bits: u16) -> f64 {
+        let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = ((bits >> 10) & 0x1f) as i32;
+        let mantissa = (bits & 0x03ff) as f64;
+        if exponent == 0 {
+            sign * mantissa * 2f64.powi(-24)
+        } else {
+            sign * (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15)
+        }
+    }
+
+    #[test]
+    fn every_finite_half_converts_to_the_right_f32() {
+        for bits in 0..=u16::MAX {
+            if (bits >> 10) & 0x1f == 0x1f {
+                continue; // infinity and NaN
+            }
+            assert_eq!(
+                f16_to_f32(bits) as f64,
+                half_reference(bits),
+                "bits 0x{bits:04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_finite_half_survives_a_round_trip() {
+        for bits in 0..=u16::MAX {
+            if (bits >> 10) & 0x1f == 0x1f {
+                continue;
+            }
+            assert_eq!(f32_to_f16(f16_to_f32(bits)), bits, "bits 0x{bits:04x}");
+        }
+    }
+
+    #[test]
+    fn f32_to_half_rounds_to_nearest_even() {
+        // The non-negative finite halves in increasing order, 0x0000..=0x7bff.
+        let table: Vec<f64> = (0..=0x7bffu16).map(half_reference).collect();
+        // Every value between neighbours, the exact midpoints (ties), and a
+        // little either side of them, plus values past both ends.
+        let mut probes: Vec<f32> = Vec::new();
+        for pair in table.windows(2) {
+            let (low, high) = (pair[0], pair[1]);
+            let mid = (low + high) / 2.0;
+            probes.push(mid as f32);
+            probes.push(((low + mid) / 2.0) as f32);
+            probes.push(((mid + high) / 2.0) as f32);
+        }
+        probes.extend([65504.0, 65519.0, 65520.0, 1e9, 2f32.powi(-25), 2f32.powi(-26), 1e-30]);
+        for probe in probes {
+            let value = probe as f64;
+            // Nearest half by search; on an exact tie the even bit pattern.
+            let mut best = 0usize;
+            let mut best_error = f64::INFINITY;
+            let near = table.partition_point(|entry| *entry < value);
+            for (candidate, entry) in table.iter().enumerate().skip(near.saturating_sub(2)).take(4) {
+                let error = (entry - value).abs();
+                if error < best_error || (error == best_error && candidate % 2 == 0) {
+                    best = candidate;
+                    best_error = error;
+                }
+            }
+            // Beyond the largest finite half, 65520 and up round to infinity.
+            let want: u16 = if value >= 65520.0 { 0x7c00 } else { best as u16 };
+            assert_eq!(f32_to_f16(probe), want, "value {probe:e}");
+            assert_eq!(f32_to_f16(-probe), want | 0x8000, "value -{probe:e}");
         }
     }
 

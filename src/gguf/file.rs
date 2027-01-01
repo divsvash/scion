@@ -92,6 +92,12 @@ impl GgufFile {
         let data_offset = align_up(header_end, alignment);
 
         for tensor in &tensors {
+            // A type this version does not know has no size to check against.
+            // The file is still listed, with the type named by its number, so
+            // a newer format can be inspected instead of refused outright.
+            if tensor.element_type.layout().is_none() {
+                continue;
+            }
             let size = tensor.byte_size().ok_or_else(|| Error::BadTensorDims {
                 name: tensor.name.clone(),
                 reason: "its shape is not a whole number of blocks for its type",
@@ -247,6 +253,31 @@ mod tests {
         let gguf = GgufFile::open(&file.path).unwrap();
         assert_eq!(gguf.version, 1);
         assert_eq!(gguf.tensors.len(), 3);
+    }
+
+    #[test]
+    fn a_tensor_of_an_unknown_type_is_listed_not_fatal() {
+        let bytes = sample()
+            .tensor_raw("future.weight", &[64, 4], 250, vec![0u8; 100])
+            .build();
+        let file = TempFile::new("unknowntype", &bytes);
+        let gguf = GgufFile::open(&file.path).unwrap();
+        let tensor = gguf.tensor("future.weight").unwrap();
+        assert_eq!(tensor.element_type.name(), "UNKNOWN(250)");
+        assert_eq!(tensor.byte_size(), None);
+        // The known tensors next to it are still read and counted.
+        assert_eq!(gguf.tensors.len(), 4);
+        assert_eq!(gguf.tensor_bytes(), 2048 + 2304 + 128);
+    }
+
+    #[test]
+    fn a_known_type_with_a_bad_shape_is_still_refused() {
+        let bytes = sample().tensor_raw("odd.weight", &[100], 2, vec![0u8; 64]).build();
+        let file = TempFile::new("oddshape", &bytes);
+        assert!(matches!(
+            GgufFile::open(&file.path),
+            Err(Error::BadTensorDims { .. })
+        ));
     }
 
     #[test]

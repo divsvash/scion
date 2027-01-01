@@ -51,19 +51,41 @@ Two commands write. Both write a new file and leave the input alone:
 
 ```
 scion set model.gguf --tensor blk.0.attn_q.weight --index 512 --value 0
-scion ablate model.gguf --tensor blk.0.attn_q.weight --head 3 --heads 32
+scion ablate model.gguf --tensor blk.0.attn_output.weight --head 3 --heads 32
 scion ablate model.gguf --tensor blk.0.attn_v.weight
 ```
 
 The default output is `<name>.edited.gguf` next to the input. `--out path` puts
 it somewhere else, and `--force` allows replacing a file that is already there.
 `--in-place` edits the input itself, and only after copying it to
-`<name>.gguf.bak`. If that backup already exists, the edit stops rather than
-overwriting what may be the last good copy.
+`<name>.gguf.bak`. If that backup already exists, the edit stops before
+touching anything, because it may be the only copy of the original. Move the
+backup aside first if you really do want to edit the same file again.
 
-A head ablation zeroes the output rows that belong to one head: with 32 heads
-and 4096 output rows, head 3 owns rows 96 to 127. That is the convention
-llama.cpp uses for `attn_q`, `attn_k`, `attn_v` and `attn_output` weights.
+A quantized block keeps its scale, so a value that does not fit is stored as
+the nearest one that does. `set` prints what the file really holds and warns
+when that is not what you asked for: putting 100 into a Q4_0 block whose scale
+is 0.5 stores 3.5.
+
+### Head ablation
+
+Where a head lives depends on the tensor, so `ablate --head` picks the axis
+from its name (override it with `--axis rows|cols`):
+
+| tensor | a head is | zeroing it |
+|---|---|---|
+| `attn_output` | a run of input columns inside every row | removes the head exactly, even with grouped-query attention |
+| `attn_v` | a run of output rows | removes the head's values; with grouped-query attention one key/value head serves several query heads, so pass the number of key/value heads as `--heads` and every query head in the group is affected |
+| `attn_q`, `attn_k` | a run of output rows | does **not** remove the head: all its attention scores become equal, so it attends uniformly and still passes on the average of the values |
+
+Fused `attn_qkv` weights are refused unless `--axis` is given, because how heads
+are interleaved in them differs between architectures. Tensors that are not 2-D
+(such as stacked expert weights) are refused too. A note on stderr says which
+of the three cases you are in.
+
+A quantized block can only hold values on its own grid, so zero is not always
+one of them (Q4_1 and Q5_1, which store an offset, are the common case). The
+nearest value is stored and a warning gives the worst error.
 
 Edits are surgical. A quantized block keeps its scale, so only the packed value
 being changed gets new bits and every other value in that block stays bit for
@@ -119,8 +141,10 @@ A few decisions worth knowing about:
   the file: each one stops with a message that says what was found and where in
   the file it was found.
 - **Unknown element types are named, not assumed.** `ls` prints the numeric
-  code for a type this version does not know, so a newer file tells you what it
-  is rather than failing silently.
+  code for a type this version does not know (`UNKNOWN(250)`) and leaves its
+  size out of the byte total, so a file with a newer format can still be opened
+  and inspected. Nothing can be edited in such a tensor, and a known type with
+  an impossible shape is still an error.
 - **Patches are sorted and applied once.** A change that straddles a read chunk
   is written once, not twice, which matters when a single edit touches a block
   at a boundary.
@@ -150,7 +174,9 @@ A few decisions worth knowing about:
   requantization and this tool does not do that.
 - `set` takes one value at a time. There is no range or bulk edit.
 - Head ablation assumes attention weights laid out the way llama.cpp writes
-  them. A model with a different head layout will zero the wrong rows.
+  them, with each head's rows (or, for `attn_output`, columns) together. A model
+  with a different head layout will zero the wrong values. It works on one
+  layer's tensor at a time.
 - Big endian GGUF files are not handled. The spec says they exist; almost
   nothing writes them.
 - `diff` compares metadata and the tensor table, not the weights themselves.
@@ -168,10 +194,13 @@ cargo test
 The tests build GGUF files in memory, so they need no model on disk. They cover
 every metadata value type, nested arrays, a truncated file, a wrong magic
 number, an unsupported version, tensor sizes and alignment, a write and read
-back round trip, an in place edit with its backup, and the quantized block
-layouts that can be edited. The K-quant tests check every block layout against
-values from llama.cpp's own dequantizer, and assert that an edit changes only
-the bits of the value it was given.
+back round trip, an in place edit with its backup (and a second one being
+refused), unknown tensor types, every one of the 63,488 finite half precision
+values converted and round-tripped, rounding to nearest even, head ablation on
+both axes, and the quantized block layouts that can be edited. The K-quant
+tests check every block layout against values from llama.cpp's own
+dequantizer, and assert that an edit changes only the bits of the value it was
+given.
 
 One test needs a real model, since it edits a real Q4_K_M file and compares the
 bytes:

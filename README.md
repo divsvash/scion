@@ -69,8 +69,26 @@ Edits are surgical. A quantized block keeps its scale, so only the packed value
 being changed gets new bits and every other value in that block stays bit for
 bit the same. Nothing is re-quantized and the tensor layout does not move.
 
+That holds for the K-quants too, which is where it takes more care. A K-quant
+super-block holds 256 values that share one or two half precision scales, a
+small scale and min for each group of 16 or 32 of them, and the values
+themselves at four, five or six bits each. Q4_K and Q5_K pack eight six bit
+scales and eight six bit mins into twelve bytes, splitting the top two bits of
+the last four of each across the high bits of earlier bytes. Editing one value
+means unpacking the field it lives in, replacing only its bits, and leaving the
+scales and every other byte of the block alone.
+
+A value that the block's scale cannot reach is refused rather than clamped:
+
+```
+$ scion set model.gguf --tensor blk.11.ffn_down.weight --index 1000 --value 1000000
+scion: cannot store 1000000 in a Q4_K block: this block's scale and min only
+reach -0.2104187 to 0.3128624, and moving them would change every other value
+in the block
+```
+
 `set` and `ablate` handle F32, F16, BF16, F64, I8, I16, I32, I64, Q4_0, Q4_1,
-Q5_0, Q5_1 and Q8_0. On a K-quant or i-quant tensor they refuse with a message
+Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K and Q8_K. i-quants are refused with a message
 naming the type instead of writing something wrong.
 
 ## How it is put together
@@ -85,6 +103,7 @@ src/gguf/cursor.rs   little endian reads that report where they ran out
 src/gguf/write.rs    output paths, streamed copies, patches, backups
 src/ggml.rs          element types and their block sizes
 src/quant.rs         values inside blocks, including quantized ones
+src/quant/k.rs       K-quant super-blocks, one file per block layout
 src/edit.rs          a value range becomes patches on disk
 ```
 
@@ -123,9 +142,12 @@ A few decisions worth knowing about:
 
 - No writing of new metadata keys, no merging, no splitting, no conversion
   between formats. Reading metadata is all `show` does.
-- K-quants and i-quants can be read, listed and compared, but not edited. Their
-  block layouts are more involved than the older types and getting them subtly
-  wrong is worse than not trying.
+- i-quants can be read, listed and compared, but not edited. Their block
+  layouts are more involved than the K-quants and getting them subtly wrong is
+  worse than not trying.
+- A K-quant edit keeps the block's scales, so it cannot move a value outside
+  the range its sub-block scale and min cover. Changing the scales is a
+  requantization and this tool does not do that.
 - `set` takes one value at a time. There is no range or bulk edit.
 - Head ablation assumes attention weights laid out the way llama.cpp writes
   them. A model with a different head layout will zero the wrong rows.
@@ -147,4 +169,13 @@ The tests build GGUF files in memory, so they need no model on disk. They cover
 every metadata value type, nested arrays, a truncated file, a wrong magic
 number, an unsupported version, tensor sizes and alignment, a write and read
 back round trip, an in place edit with its backup, and the quantized block
-layouts that can be edited.
+layouts that can be edited. The K-quant tests check every block layout against
+values from llama.cpp's own dequantizer, and assert that an edit changes only
+the bits of the value it was given.
+
+One test needs a real model, since it edits a real Q4_K_M file and compares the
+bytes:
+
+```
+SCION_KQUANT_MODEL=some-model-Q4_K_M.gguf cargo test --test kquant_model -- --ignored
+```

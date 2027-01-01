@@ -104,5 +104,20 @@ pub fn table(gguf: &GgufFile) -> String {
         format::count(gguf.data_offset),
         gguf.alignment
     ));
+    let unknown = gguf
+        .tensors
+        .iter()
+        .filter(|tensor| tensor.element_type.layout().is_none())
+        .count();
+    if unknown > 0 {
+        out.push_str(&format!(
+            "note: {} {} a type this version of scion does not know, \
+so {} size{} left out of the byte total above (the parameters are counted)\n",
+            format::count(unknown as u64),
+            if unknown == 1 { "tensor uses" } else { "tensors use" },
+            if unknown == 1 { "its" } else { "their" },
+            if unknown == 1 { " is" } else { "s are" },
+        ));
+    }
     out
 }

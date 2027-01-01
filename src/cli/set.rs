@@ -71,7 +71,12 @@ pub fn run(raw: &[OsString]) -> Result<ExitCode> {
         tensor.element_type.name(),
         format::count(report.blocks as u64)
     );
-    if report.worst_miss > 0.0 {
+    // A float type losing the last bits is ordinary rounding, and the stored
+    // value above already shows it. Say something only when the loss is
+    // bigger than that: a quantized block's grid, or a clamp.
+    if report.worst_miss > 0.0
+        && (tensor.element_type.is_quantized() || report.worst_miss > 0.5)
+    {
         eprintln!(
             "warning: you asked for {value} but the file holds {}; {} cannot store that exactly",
             report.stored,

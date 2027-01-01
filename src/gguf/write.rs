@@ -143,19 +143,43 @@ pub fn apply_in_place(path: &Path, patches: &[Patch]) -> Result<()> {
 
 /// Copy the input next to itself before an in place edit. An existing backup
 /// is never overwritten: it may be the last good copy.
+///
+/// `fs::copy` silently replaces its destination, so the backup is created
+/// with `create_new`, which fails if the file is already there. A copy that
+/// stops half way is removed again, so it cannot pass for a good backup.
 pub fn write_backup(input: &Path) -> Result<PathBuf> {
     let target = backup_path(input);
-    fs::copy(input, &target).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::AlreadyExists {
-            Error::Cli(format!(
-                "{} already exists; move it aside before editing in place again",
+    let mut backup = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::Cli(format!(
+                    "{} already exists; move it aside before editing in place again",
+                    target.display()
+                ))
+            } else {
+                Error::Io(err)
+            }
+        })?;
+    let copied = File::open(input)
+        .and_then(|mut source| std::io::copy(&mut source, &mut backup))
+        .and_then(|bytes| backup.sync_all().map(|()| bytes));
+    match copied {
+        Ok(bytes) if bytes == fs::metadata(input)?.len() => Ok(target),
+        Ok(_) => {
+            let _ = fs::remove_file(&target);
+            Err(Error::Cli(format!(
+                "the input changed while it was being backed up; nothing was edited ({} was removed)",
                 target.display()
-            ))
-        } else {
-            Error::Io(err)
+            )))
         }
-    })?;
-    Ok(target)
+        Err(err) => {
+            let _ = fs::remove_file(&target);
+            Err(Error::Io(err))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +235,26 @@ mod tests {
         let output = TempFile::new("out", &[2u8; 8]);
         let err = copy_with_patches(&input.path, &output.path, &[], false).unwrap_err();
         assert!(err.to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn an_existing_backup_is_never_overwritten() {
+        let input = TempFile::new("keep", &[1u8; 16]);
+        let backup = backup_path(&input.path);
+        let _ = fs::remove_file(&backup);
+
+        // The first backup is a copy of the input.
+        write_backup(&input.path).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), vec![1u8; 16]);
+
+        // The input has since been edited. A second backup must refuse, and
+        // the first one, the only copy of the original, must survive.
+        fs::write(&input.path, [2u8; 16]).unwrap();
+        let err = write_backup(&input.path).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read(&backup).unwrap(), vec![1u8; 16]);
+        assert_eq!(fs::read(&input.path).unwrap(), vec![2u8; 16]);
+        let _ = fs::remove_file(&backup);
     }
 
     #[test]

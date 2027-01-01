@@ -51,7 +51,7 @@ pub fn run(raw: &[OsString]) -> Result<ExitCode> {
     let explicit_axis = args.value("axis").map(Axis::parse).transpose()?;
     let spans = match (args.number::<u64>("head")?, args.number::<u64>("heads")?) {
         (Some(head), Some(heads)) => {
-            let axis = explicit_axis.unwrap_or_else(|| Axis::default_for(&tensor.name));
+            let axis = axis_for(&tensor.name, explicit_axis)?;
             let spans = edit::head_spans(&tensor, head, heads, axis)?;
             // Only once the ranges are known to be usable: a note about a head
             // that is then refused would be noise in front of the error.
@@ -116,6 +116,18 @@ the worst stored value is {} (error {}), so those values are not exactly zero",
     Ok(ExitCode::SUCCESS)
 }
 
+/// The axis a head lives on for this tensor, refusing a fused weight whose
+/// head order differs between architectures.
+fn axis_for(name: &str, explicit: Option<Axis>) -> Result<Axis> {
+    if name.contains("qkv") && explicit.is_none() {
+        return Err(Error::Cli(format!(
+            "\"{name}\" is a fused query/key/value weight, where the rows of one head are not together; \
+ablate attn_output for this head instead, or pass --axis if you know the layout"
+        )));
+    }
+    Ok(explicit.unwrap_or_else(|| Axis::default_for(name)))
+}
+
 /// One line on stderr saying what zeroing this tensor does to the head.
 fn head_note(name: &str, axis: Axis) -> String {
     let where_it_lives = match axis {
@@ -138,6 +150,14 @@ and still passes on the average of the values; ablate attn_output to remove a he
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fused_weight_needs_an_explicit_axis() {
+        assert!(axis_for("blk.1.attn_qkv.weight", None).is_err());
+        assert!(axis_for("blk.1.attn_qkv.weight", Some(Axis::Rows)).is_ok());
+        assert_eq!(axis_for("blk.1.attn_output.weight", None).unwrap(), Axis::Cols);
+        assert_eq!(axis_for("blk.1.attn_v.weight", None).unwrap(), Axis::Rows);
+    }
 
     #[test]
     fn the_note_tells_the_truth_about_each_tensor() {
